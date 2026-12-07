@@ -50,7 +50,10 @@ async function pull() {
   const remote = await getFile('state/state.json');
   if (remote) {
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
-    fs.writeFileSync(STATE_PATH, remote.content);
+    // tulis atomik: tmp + rename, supaya bot tidak pernah membaca state setengah jadi
+    const tmp = `${STATE_PATH}.tmp`;
+    fs.writeFileSync(tmp, remote.content);
+    fs.renameSync(tmp, STATE_PATH);
     shaCache.set('state/state.json', remote.sha);
     console.log('[state-sync] state dipulihkan dari GitHub');
   } else {

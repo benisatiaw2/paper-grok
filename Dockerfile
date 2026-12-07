@@ -10,4 +10,4 @@ ENV NODE_ENV=production
 ENV PAPER_STATE_PATH=/data/state.json
 ENV DECISION_LOG_DIR=/data/decisions
 EXPOSE 8080
-CMD ["sh","-c","mkdir -p /data/decisions && node state-sync.mjs pull && node state-sync.mjs push & exec npx next start -p ${PORT:-8080}"]
+CMD ["sh","-c","mkdir -p /data/decisions && node state-sync.mjs pull && (node state-sync.mjs push &) && exec npx next start -p ${PORT:-8080}"]
