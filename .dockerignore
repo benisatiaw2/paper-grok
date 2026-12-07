@@ -1,0 +1,8 @@
+paper-trading-bot-template/node_modules
+paper-trading-bot-template/.next
+paper-trading-bot-template/data-percobaan-grok
+zrok-home
+bot.env
+tunnel.env
+control-password.txt
+oracle/oracle-key
