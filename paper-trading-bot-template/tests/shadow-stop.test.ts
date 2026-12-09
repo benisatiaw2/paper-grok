@@ -39,7 +39,7 @@ async function setup(withLog = false) {
     dir = mkdtempSync(path.join(tmpdir(), "shadow-log-"));
     dirs.push(dir);
   }
-  const engine = new PaperEngine({ market, now: time.now, ...(withLog ? { decisions: new FileDecisionLog({ dir }) } : {}) });
+  const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 }, ...(withLog ? { decisions: new FileDecisionLog({ dir }) } : {}) });
   await engine.start();
   await engine.tick();
   expect(engine.snapshot().current.positions).toHaveLength(1);

@@ -11,8 +11,8 @@ export function allPass(): SafetyCheck[] {
 export function validEntry(overrides: Partial<EntryFacts> = {}): EntryFacts {
   return {
     now: 1_000_000,
-    cashUsd: 5,
-    equityUsd: 5,
+    cashUsd: 10,
+    equityUsd: 10,
     openPositions: 0,
     heldMints: [],
     mint: "Mint111",
@@ -90,6 +90,8 @@ export class FakeMarket implements MarketData {
     liquidityUsd: 50_000,
     fetchedAt: 1_000_000,
   };
+  /** Per-mint mark override for the batched lookup (multi-position tests). */
+  priceByMint = new Map<string, number>();
   sol = 50;
   /** When true the batched lookup leaves SOL out, as the API does when it has no price for it. */
   solMissing = false;
@@ -127,6 +129,28 @@ export class FakeMarket implements MarketData {
     return { ...this.buyQuote, fetchedAt: this.now() };
   }
 
+  /** Shadow lookup knobs: prices by mint, skip reason, and call log. */
+  shadowPriceByMint = new Map<string, number>();
+  shadowSkipped: "paused" | "budget" | null = null;
+  shadowStatus: number | null = 200;
+  shadowCalls: string[][] = [];
+
+  async shadowPrices(mints: string[]): Promise<{
+    prices: Map<string, PriceQuote>;
+    status: number | null;
+    skipped: "paused" | "budget" | null;
+  }> {
+    this.shadowCalls.push([...mints]);
+    const prices = new Map<string, PriceQuote>();
+    if (!this.shadowSkipped) {
+      for (const mint of mints) {
+        const usd = this.shadowPriceByMint.get(mint);
+        if (usd != null) prices.set(mint, { usdPrice: usd, decimals: 6, liquidityUsd: 50_000, fetchedAt: this.now() });
+      }
+    }
+    return { prices, status: this.shadowStatus, skipped: this.shadowSkipped };
+  }
+
   async quoteSell(): Promise<JupiterQuote | null> {
     this.sellCalls += 1;
     const swap = this.sellValues?.shift();
@@ -160,7 +184,11 @@ export class FakeMarket implements MarketData {
           prices.set(mint, { usdPrice: this.sol, decimals: 9, liquidityUsd: 1_000_000, fetchedAt: this.now() });
         }
       } else if (this.priceQuote) {
-        prices.set(mint, { ...this.priceQuote, fetchedAt: this.now() });
+        prices.set(mint, {
+          ...this.priceQuote,
+          usdPrice: this.priceByMint.get(mint) ?? this.priceQuote.usdPrice,
+          fetchedAt: this.now(),
+        });
       }
     }
     return {

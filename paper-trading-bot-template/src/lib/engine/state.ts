@@ -65,6 +65,8 @@ export type SessionReport = {
   startedAt: number;
   stoppedAt: number;
   stopReason: string;
+  /** Session length snapshot taken at start (ms). Absent on pre-snapshot reports (12 h cohort). */
+  sessionMs?: number;
   startingCashUsd: number;
   finalCashUsd: number;
   pnlUsd: number;
@@ -86,6 +88,10 @@ export type Session = {
   approved: boolean;
   startedAt: number | null;
   endsAt: number | null;
+  /** Session length snapshot taken at start; config changes never extend a running session. */
+  sessionMs?: number;
+  /** Lifetime closed-trade count at which entries halt and the session finalizes when flat. */
+  gateTarget?: number;
   stoppedAt: number | null;
   stopReason: string | null;
   startingCashUsd: number;
@@ -141,6 +147,10 @@ export function migratePersisted(state: Persisted): Persisted {
   const current = state.current;
   if (current && Array.isArray(current.positions)) {
     current.positions = current.positions.map((position) => withPartialDefaults(position));
+  }
+  // Sessions started before the sessionMs snapshot existed were 12 h sessions.
+  if (current && current.startedAt != null && current.sessionMs == null) {
+    current.sessionMs = 12 * 60 * 60 * 1000;
   }
   if (Array.isArray(state.parked)) {
     state.parked = state.parked.map((position) => withPartialDefaults(position));

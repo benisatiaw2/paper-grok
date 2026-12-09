@@ -1,4 +1,4 @@
-import { LIMITS } from "@/lib/config";
+import { LIMITS, SHADOW5S } from "@/lib/config";
 import { LiveMarket } from "@/lib/analysis/liveMarket";
 import { FileDecisionLog } from "@/lib/engine/decisionLog";
 import { PaperEngine } from "@/lib/engine/paperEngine";
@@ -19,6 +19,13 @@ function bootLoop(): void {
   setInterval(() => {
     void engine.tick();
   }, LIMITS.tickMs);
+  // Shadow 5 s checks run on their own interval, outside the tick queue.
+  // Off since Ronde 2 (S-4 failed twice; adoption dead under the registered rule).
+  if (SHADOW5S.enabled) {
+    setInterval(() => {
+      void engine.shadowTick();
+    }, SHADOW5S.intervalMs);
+  }
 }
 
 export function getEngine(): PaperEngine {

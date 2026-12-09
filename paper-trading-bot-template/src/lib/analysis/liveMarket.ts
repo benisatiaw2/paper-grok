@@ -1,6 +1,8 @@
 import {
   DEXSCREENER_BOOSTS_URL,
   DEXSCREENER_TOKENS_URL,
+  ENTRY_RETRY_MAX,
+  ENTRY_RETRY_SPACING_MS,
   GECKO_SOLANA_URL,
   GECKO_TRENDING_URL,
   JUPITER_PRICE_URL,
@@ -11,9 +13,11 @@ import {
   PRICE_RETRY_DELAYS_MS,
   PRICE_RETRY_JITTER,
   RUGCHECK_URL,
+  SHADOW5S,
   SOL_MINT,
   SOLANA_RPCS,
 } from "@/lib/config";
+import { JupiterBudget } from "@/lib/analysis/jupiterBudget";
 import type {
   Candidate,
   FlowM15,
@@ -44,8 +48,9 @@ import type { MarketData } from "@/lib/analysis/market";
 /** Jupiter lite price v3 accepts at most 50 ids per call. */
 const MAX_PRICE_IDS = 50;
 
+/** 5xx only. A 429 is never retried (owner rule, Dec 7 2026). */
 function retryable(status: number | null): boolean {
-  return status === 429 || (status != null && status >= 500);
+  return status != null && status >= 500;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -73,6 +78,11 @@ export type LiveMarketOptions = {
   jitter?: number;
   /** The whole price lookup (all attempts and waits) stays inside this budget. Default 10 s. */
   budgetMs?: number;
+  /** Entry-quote connection-failure retry spacing. Default 5 s, max 2 retries. */
+  entryRetrySpacingMs?: number;
+  entryRetryMax?: number;
+  /** Shared Jupiter token budget (real path priority, shadow reserve). */
+  budget?: JupiterBudget;
   /** Test hooks. */
   random?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -83,6 +93,9 @@ export class LiveMarket implements MarketData {
   private readonly retryDelaysMs: readonly number[];
   private readonly jitter: number;
   private readonly budgetMs: number;
+  private readonly entryRetrySpacingMs: number;
+  private readonly entryRetryMax: number;
+  private readonly budget: JupiterBudget;
   private readonly random: () => number;
   private readonly wait: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly clock: () => number;
@@ -91,9 +104,19 @@ export class LiveMarket implements MarketData {
     this.retryDelaysMs = options.retryDelaysMs ?? PRICE_RETRY_DELAYS_MS;
     this.jitter = options.jitter ?? PRICE_RETRY_JITTER;
     this.budgetMs = options.budgetMs ?? PRICE_LOOKUP_BUDGET_MS;
+    this.entryRetrySpacingMs = options.entryRetrySpacingMs ?? ENTRY_RETRY_SPACING_MS;
+    this.entryRetryMax = options.entryRetryMax ?? ENTRY_RETRY_MAX;
+    this.clock = options.clock ?? Date.now;
+    this.budget =
+      options.budget ??
+      new JupiterBudget({
+        maxPerMinute: SHADOW5S.budgetPerMinute,
+        reserve: SHADOW5S.reserveTokens,
+        pauseAfter429Ms: SHADOW5S.pauseAfter429Ms,
+        clock: this.clock,
+      });
     this.random = options.random ?? Math.random;
     this.wait = options.sleep ?? sleep;
-    this.clock = options.clock ?? Date.now;
   }
 
   private jittered(baseMs: number): number {
@@ -157,18 +180,24 @@ export class LiveMarket implements MarketData {
   }
 
   async quoteBuy(mint: string, lamports: string, signal?: AbortSignal): Promise<JupiterQuote | null> {
-    return this.quote(SOL_MINT, mint, lamports, signal);
+    // Buys only happen on the entry path: connection failures retry at 5 s spacing, max 2.
+    return this.quote(SOL_MINT, mint, lamports, signal, true);
   }
 
-  async quoteSell(mint: string, tokenRaw: string, signal?: AbortSignal): Promise<JupiterQuote | null> {
-    return this.quote(mint, SOL_MINT, tokenRaw, signal);
+  async quoteSell(
+    mint: string,
+    tokenRaw: string,
+    signal?: AbortSignal,
+    opts?: { entrySpacing?: boolean },
+  ): Promise<JupiterQuote | null> {
+    return this.quote(mint, SOL_MINT, tokenRaw, signal, opts?.entrySpacing === true);
   }
 
   /**
-   * One call per 50 ids: `price/v3?ids=SOL,mint1,mint2`. A 429 or 5xx is retried after a jittered,
+   * One call per 50 ids: `price/v3?ids=SOL,mint1,mint2`. A 5xx is retried after a jittered,
    * growing wait (default about 1.5 s, then 3 s), as long as the whole lookup stays inside the budget
-   * (default 10 s, so a 15 s tick keeps its interval and marks stay fresh). Every attempt, with its
-   * HTTP status and whether it succeeded, is returned in `attempts` and written to the server log.
+   * (default 10 s, so a 15 s tick keeps its interval and marks stay fresh). A 429 is never retried.
+   * Every attempt, with its HTTP status and whether it succeeded, is returned in `attempts`.
    */
   async prices(mints: string[], signal?: AbortSignal): Promise<PriceBatch> {
     const ids = [...new Set(mints)].filter((id) => id.length > 0);
@@ -229,9 +258,35 @@ export class LiveMarket implements MarketData {
     const t0 = this.clock();
     // The HTTP timeout never reaches past the budget (but is never below one attempt's worth).
     const timeout = Math.max(MIN_ATTEMPT_MS, Math.min(8_000, this.budgetMs - (t0 - started)));
+    this.budget.acquireReal();
     const result = await fetchJson(url, signal, timeout);
+    if (result.status === 429) this.budget.record429();
     attempts.push({ attempt: attempts.length + 1, status: result.status, ok: result.ok, delayMs, ms: this.clock() - t0 });
     return result;
+  }
+
+  /**
+   * Shadow-only batched price lookup: one attempt, never retried, spends only
+   * budget headroom above the real-path reserve. Returns `skipped` when the
+   * budget or a 429 pause blocks the call.
+   */
+  async shadowPrices(
+    mints: string[],
+    signal?: AbortSignal,
+  ): Promise<{ prices: Map<string, PriceQuote>; status: number | null; skipped: "paused" | "budget" | null }> {
+    const ids = [...new Set(mints)].filter((id) => id.length > 0).slice(0, MAX_PRICE_IDS);
+    const prices = new Map<string, PriceQuote>();
+    if (ids.length === 0) return { prices, status: null, skipped: null };
+    if (!this.budget.tryAcquireShadow()) {
+      return { prices, status: null, skipped: this.budget.shadowPaused() ? "paused" : "budget" };
+    }
+    const url = `${JUPITER_PRICE_URL}?ids=${ids.map((id) => encodeURIComponent(id)).join(",")}`;
+    const result = await fetchJson(url, signal, 4_000);
+    if (result.status === 429) this.budget.record429();
+    if (!result.ok) return { prices, status: result.status, skipped: null };
+    const fetchedAt = Date.now();
+    for (const [mint, quote] of parseJupiterPrices(result.body, ids, fetchedAt)) prices.set(mint, quote);
+    return { prices, status: result.status, skipped: null };
   }
 
   async price(mint: string, signal?: AbortSignal): Promise<PriceQuote | null> {
@@ -257,18 +312,31 @@ export class LiveMarket implements MarketData {
     outputMint: string,
     amount: string,
     signal?: AbortSignal,
+    entrySpacing = false,
   ): Promise<JupiterQuote | null> {
     const url = new URL(JUPITER_QUOTE_URL);
     url.searchParams.set("inputMint", inputMint);
     url.searchParams.set("outputMint", outputMint);
     url.searchParams.set("amount", amount);
     url.searchParams.set("slippageBps", String(LIMITS.maxSlippageBps));
-    const result = await fetchJson(url.toString(), signal);
-    if (!result.ok) {
-      console.warn(`jupiter quote api failed: ${result.status ?? result.error}`);
-      return null;
+    for (let attempt = 0; ; attempt += 1) {
+      this.budget.acquireReal();
+      const result = await fetchJson(url.toString(), signal);
+      if (result.status === 429) this.budget.record429();
+      if (result.ok) return parseJupiterQuote(result.body, Date.now());
+      // Entry spacing (owner rule): connection failures only (no HTTP response),
+      // 5 s apart, at most ENTRY_RETRY_MAX retries, then fail closed. 429/5xx never retry here.
+      const connectionFailure = result.status == null && !signal?.aborted;
+      if (!entrySpacing || !connectionFailure || attempt >= this.entryRetryMax) {
+        console.warn(`jupiter quote api failed: ${result.status ?? result.error}`);
+        return null;
+      }
+      console.warn(
+        `jupiter quote connection failure, entry retry ${attempt + 1}/${this.entryRetryMax} in ${this.entryRetrySpacingMs} ms`,
+      );
+      await this.wait(this.entryRetrySpacingMs, signal);
+      if (signal?.aborted) return null;
     }
-    return parseJupiterQuote(result.body, Date.now());
   }
 
   private async mintAccount(

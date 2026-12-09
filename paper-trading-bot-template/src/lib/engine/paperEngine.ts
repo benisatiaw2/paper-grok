@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { LIMITS, SHADOW_REMAINDER_STOP_FRACTION, SOL_MINT, type Limits } from "@/lib/config";
+import { LIMITS, SHADOW5S, SHADOW_REMAINDER_STOP_FRACTION, SOL_MINT, type Limits } from "@/lib/config";
+import { evaluateShadowTrigger, proximityGate, shadowLevels, type ShadowLevelName } from "@/lib/engine/shadowCheck";
 import type {
   Candidate,
   EntryContext,
@@ -116,6 +117,20 @@ export class PaperEngine {
     lastLookupAt: null as number | null,
     lastStatus: null as number | null,
   };
+  /** Shadow 5 s checks (measurement only): per-position tracking, memory only. */
+  private lastTickFinishedAt: number | null = null;
+  private readonly shadowEnabled: boolean;
+  private shadowPrevMarks = new Map<string, number>();
+  private shadowTracked = new Map<
+    string,
+    {
+      symbol: string;
+      mint: string;
+      checks: number;
+      skipped: number;
+      triggers: Map<ShadowLevelName, { at: number; markUsd: number; levelUsd: number }>;
+    }
+  >();
 
   constructor(options: {
     market: MarketData;
@@ -124,11 +139,14 @@ export class PaperEngine {
     persist?: (state: Persisted) => void;
     initial?: Persisted;
     decisions?: DecisionSink;
+    /** Shadow 5 s polling switch; defaults to SHADOW5S.enabled (off since Ronde 2). */
+    shadowEnabled?: boolean;
   }) {
     this.market = options.market;
     this.decisions = options.decisions ?? new NullDecisionLog();
     this.now = options.now ?? (() => Date.now());
     this.limits = { ...LIMITS, ...options.limits };
+    this.shadowEnabled = options.shadowEnabled ?? SHADOW5S.enabled;
     this.write = options.persist;
     // An older state.json has no partial take-profit fields; give open positions the defaults.
     this.state = migratePersisted(options.initial ?? initialState());
@@ -150,6 +168,10 @@ export class PaperEngine {
   recordBoot(): void {
     const session = this.state.current;
     this.emit("boot", {
+      buildId: process.env.PAPER_BUILD_ID ?? "unknown",
+      sessionMs: this.limits.sessionMs,
+      chainGateTrades: this.limits.chainGateTrades,
+      chainCompleteTrades: this.limits.chainCompleteTrades,
       node: process.version,
       sessionStatus: session.status,
       openPositions: session.positions.length,
@@ -166,6 +188,7 @@ export class PaperEngine {
         tickMs: this.limits.tickMs,
       },
       shadowRemainderStopFraction: SHADOW_REMAINDER_STOP_FRACTION,
+      shadow5s: { ...SHADOW5S },
     });
   }
 
@@ -185,9 +208,94 @@ export class PaperEngine {
         await this.step();
       } catch (error) {
         this.log(`execution: tick failed ${error instanceof Error ? error.message : "unknown"}`, "warn");
+      } finally {
+        this.lastTickFinishedAt = this.now();
       }
       return this.result(true);
     });
+  }
+
+  /**
+   * Shadow 5 s check (measurement only; never trades). Runs outside the tick
+   * queue on its own interval: snapshots open positions, applies the
+   * proximity gate against the last real marks, and spends one batched
+   * shadow price call only when a position is near a trigger level.
+   * Counterfactual first crossings land in the decision log as
+   * shadow5s_trigger; a shadow5s_summary is emitted when a tracked
+   * position closes.
+   */
+  async shadowTick(): Promise<void> {
+    if (!this.shadowEnabled) return;
+    try {
+      const session = this.state.current;
+      const open = new Map(session.positions.map((p) => [p.id, p]));
+      for (const [id, tracked] of [...this.shadowTracked]) {
+        if (!open.has(id)) {
+          this.emit("shadow5s_summary", {
+            positionId: id,
+            symbol: tracked.symbol,
+            mint: tracked.mint,
+            checks: tracked.checks,
+            skipped: tracked.skipped,
+            triggers: [...tracked.triggers].map(([level, t]) => ({ level, at: t.at, markUsd: t.markUsd, levelUsd: t.levelUsd })),
+          });
+          this.shadowTracked.delete(id);
+          this.shadowPrevMarks.delete(id);
+        }
+      }
+      if (session.status !== "active" || !session.approved || session.positions.length === 0) return;
+      const now = this.now();
+      const gated: { position: Position; realMarkUsd: number }[] = [];
+      for (const position of session.positions) {
+        const realMark = session.marks[position.mint]?.usd ?? null;
+        const prev = this.shadowPrevMarks.get(position.id) ?? null;
+        if (realMark != null) this.shadowPrevMarks.set(position.id, realMark);
+        if (realMark == null) continue;
+        if (proximityGate(realMark, prev, shadowLevels(position))) gated.push({ position, realMarkUsd: realMark });
+      }
+      if (gated.length === 0) return;
+      const result = await this.market.shadowPrices(gated.map((g) => g.position.mint));
+      for (const { position, realMarkUsd } of gated) {
+        let tracked = this.shadowTracked.get(position.id);
+        if (!tracked) {
+          tracked = { symbol: position.symbol, mint: position.mint, checks: 0, skipped: 0, triggers: new Map() };
+          this.shadowTracked.set(position.id, tracked);
+        }
+        if (result.skipped) {
+          tracked.skipped += 1;
+          continue;
+        }
+        tracked.checks += 1;
+        const mark = result.prices.get(position.mint)?.usdPrice ?? null;
+        const levels = shadowLevels(position);
+        this.emit("shadow5s_check", {
+          positionId: position.id,
+          symbol: position.symbol,
+          mint: position.mint,
+          markUsd: mark,
+          realMarkUsd,
+          status: result.status,
+          msSinceLastTick: this.lastTickFinishedAt == null ? null : now - this.lastTickFinishedAt,
+          levels: levels.map((l) => ({ level: l.level, priceUsd: l.priceUsd })),
+        });
+        if (mark == null) continue;
+        const trigger = evaluateShadowTrigger(mark, levels);
+        if (trigger && !tracked.triggers.has(trigger.level)) {
+          tracked.triggers.set(trigger.level, { at: now, markUsd: mark, levelUsd: trigger.priceUsd });
+          this.emit("shadow5s_trigger", {
+            positionId: position.id,
+            symbol: position.symbol,
+            mint: position.mint,
+            level: trigger.level,
+            markUsd: mark,
+            levelUsd: trigger.priceUsd,
+            realMarkUsd,
+          });
+        }
+      }
+    } catch {
+      /* shadow is diagnostics only; it must never reach trading code */
+    }
   }
 
   async start(): Promise<ActionResult> {
@@ -210,6 +318,11 @@ export class PaperEngine {
         approved: true,
         startedAt: now,
         endsAt: now + this.limits.sessionMs,
+        sessionMs: this.limits.sessionMs,
+        gateTarget:
+          this.lifetimeClosedTrades() < this.limits.chainGateTrades
+            ? this.limits.chainGateTrades
+            : this.limits.chainCompleteTrades,
         startingCashUsd: cash,
         cashUsd: cash,
         goalUsd: this.limits.defaultGoalUsd,
@@ -419,9 +532,18 @@ export class PaperEngine {
       if (session.status === "active" && session.approved) {
         await this.manageExits(signal);
         if (this.haltEntries) return;
+        // Chain gate finalize takes precedence over other stop triggers when flat:
+        // insufficient_capital/session_time must not mask human_gate/chain_complete.
+        const gateFirst = this.gateStopReason();
+        if (gateFirst && this.state.current.positions.length === 0) {
+          await this.beginStop(gateFirst);
+          return;
+        }
         const trigger = this.stopTrigger();
         if (trigger) await this.beginStop(trigger);
-        else {
+        else if (gateFirst) {
+          // Gate reached with positions open: entries halt; exits stay signal-driven.
+        } else {
           await this.maybeEnter(signal);
           if (this.haltEntries) return;
           const again = this.stopTrigger();
@@ -533,6 +655,9 @@ export class PaperEngine {
       }
       const mark = this.freshMark(position.mint);
       this.trackShadow(position, mark);
+      if (mark && mark.usd > 0) {
+        position.peakMarkUsd = Math.max(position.peakMarkUsd ?? position.entryPriceUsd, mark.usd);
+      }
       const decision = evaluateExit({
         mode: "manage",
         stopPriceUsd: position.stopPriceUsd,
@@ -542,6 +667,7 @@ export class PaperEngine {
         now: this.now(),
         maxQuoteAgeMs: this.limits.maxQuoteAgeMs,
       });
+      let exitReason: ExitReason | null = decision.exit ? decision.reason : null;
       if (!decision.exit) {
         if (decision.code === "no_data") {
           this.logLimited(`mark:${position.mint}`, `${decision.message} for ${position.symbol}`);
@@ -549,18 +675,30 @@ export class PaperEngine {
           this.clearLimited(`mark:${position.mint}`, `recovered: mark available again for ${position.symbol}`);
           // No stop-loss or take-profit this tick, so the partial take-profit may fire.
           if (decision.code === "hold") await this.maybePartialTakeProfit(position, mark, signal);
+          // Ronde 1: after the partial, the remainder exits on a trailing stop
+          // 10% below its peak fresh mark.
+          if (
+            decision.code === "hold" &&
+            position.partialTaken === true &&
+            mark &&
+            position.peakMarkUsd &&
+            mark.usd <= position.peakMarkUsd * (1 - this.limits.trailingStopFraction)
+          ) {
+            exitReason = "trailing_stop";
+          }
         }
-        continue;
+        if (!exitReason) continue;
       }
       this.clearLimited(`mark:${position.mint}`, `recovered: mark available again for ${position.symbol}`);
       this.emit("exit_trigger", {
         symbol: position.symbol,
         mint: position.mint,
-        reason: decision.reason,
+        reason: exitReason,
         markUsd: mark?.usd ?? null,
         stopUsd: position.stopPriceUsd,
         takeProfitUsd: position.takeProfitPriceUsd,
         partialTaken: position.partialTaken === true,
+        peakMarkUsd: position.peakMarkUsd ?? null,
       });
       const quote = await this.market.quoteSell(position.mint, position.tokenRaw, signal);
       if (this.haltEntries || signal.aborted) return;
@@ -571,7 +709,7 @@ export class PaperEngine {
       this.clearLimited(`exitquote:${position.mint}`);
       // The stop-loss or take-profit already triggered off a fresh token mark, so a missing SOL
       // price may fall back to the last-known one for the fee only.
-      const applied = this.applySell(position, quote, decision.reason, decision.reason === "stop_loss", true);
+      const applied = this.applySell(position, quote, exitReason as ExitReason, exitReason === "stop_loss", true);
       if (!applied.ok) this.logLimited(`exitfail:${position.mint}`, applied.message);
     }
   }
@@ -842,7 +980,9 @@ export class PaperEngine {
     if (this.haltEntries || signal.aborted) return;
     const second = await this.market.quoteBuy(candidate.mint, amount, signal);
     if (this.haltEntries || signal.aborted) return;
-    const sell = second ? await this.market.quoteSell(candidate.mint, second.outAmount, signal) : null;
+    const sell = second
+      ? await this.market.quoteSell(candidate.mint, second.outAmount, signal, { entrySpacing: true })
+      : null;
     if (this.haltEntries || signal.aborted) return;
     if (first || second || sell) this.state.observability.jupiterReachable = true;
     const simulation = simulationFromQuotes(first, second, sell, this.limits);
@@ -1162,6 +1302,7 @@ export class PaperEngine {
       startedAt: session.startedAt ?? stoppedAt,
       stoppedAt,
       stopReason: session.stopReason ?? "unknown",
+      sessionMs: session.sessionMs,
       startingCashUsd: session.startingCashUsd,
       finalCashUsd: session.cashUsd,
       pnlUsd: roundUsd(session.cashUsd - session.startingCashUsd),
@@ -1193,13 +1334,28 @@ export class PaperEngine {
     );
   }
 
+  private lifetimeClosedTrades(): number {
+    return (
+      this.state.history.reduce((sum, report) => sum + report.trades.length, 0) +
+      this.state.current.trades.length +
+      this.state.manualCloses.length
+    );
+  }
+
+  /** Chain gate: reached when lifetime closed trades hit this session's gate target. */
+  private gateStopReason(): StopReason | null {
+    const target = this.state.current.gateTarget;
+    if (target == null || this.lifetimeClosedTrades() < target) return null;
+    return target >= this.limits.chainCompleteTrades ? "chain_complete" : "human_gate";
+  }
+
   private stopTrigger(): StopReason | null {
     const session = this.state.current;
     if (session.startedAt == null) return null;
     return sessionStopTrigger({
       now: this.now(),
       startedAt: session.startedAt,
-      sessionMs: this.limits.sessionMs,
+      sessionMs: session.sessionMs ?? this.limits.sessionMs,
       equityUsd: this.equityNow(),
       goalUsd: activeGoal(session.goalUsd, session.pendingGoalUsd),
       cashUsd: session.cashUsd,

@@ -121,6 +121,8 @@ export type BuiltPosition = {
   originalEntryNotionalUsd?: number;
   originalEntryFeeUsd?: number;
   partialTaken?: boolean;
+  /** Highest fresh mark seen since entry (Ronde 1 trailing stop). Absent on older records. */
+  peakMarkUsd?: number;
   /** The partial leg, once taken. entryNotionalUsd, entryFeeUsd and tokenRaw then describe what is left. */
   partialLeg?: ExitLeg;
   /**

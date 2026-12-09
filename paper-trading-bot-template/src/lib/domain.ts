@@ -137,6 +137,7 @@ export type ShadowResult = ShadowStop & {
 export type ExitReason =
   | "stop_loss"
   | "take_profit"
+  | "trailing_stop"
   | "kill_switch"
   | "take_profit_now"
   | "session_goal"
@@ -148,4 +149,6 @@ export type StopReason =
   | "take_profit_now"
   | "session_time"
   | "session_goal"
-  | "insufficient_capital";
+  | "insufficient_capital"
+  | "human_gate"
+  | "chain_complete";

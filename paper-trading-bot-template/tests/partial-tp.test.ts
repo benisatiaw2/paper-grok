@@ -36,9 +36,9 @@ function px(usd: number, at: number): PriceQuote {
 async function open(
   time: ReturnType<typeof clock>,
   market: FakeMarket,
-  limits: ConstructorParameters<typeof PaperEngine>[0]["limits"] = {},
+  limits: ConstructorParameters<typeof PaperEngine>[0]["limits"] = { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 },
 ) {
-  const engine = new PaperEngine({ market, now: time.now, limits });
+  const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1, ...limits } });
   await engine.start();
   await engine.tick();
   expect(engine.snapshot().current.positions).toHaveLength(1);
@@ -414,7 +414,7 @@ describe("state migration", () => {
     const legacy = await legacyState();
     const time = clock();
     const market = ready(time.now);
-    const engine = new PaperEngine({ market, now: time.now, initial: legacy });
+    const engine = new PaperEngine({ market, now: time.now, initial: legacy, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     expect(engine.view().positions[0]).toMatchObject({ partialTaken: false, soldFraction: 0, originalQty: 1 });
     market.sellValues = [0.55];
     await tickAt(engine, time, market, 1.1);
@@ -445,7 +445,7 @@ describe("readiness display (engine level)", () => {
     const time = clock();
     const market = ready(time.now);
     market.candidates = [];
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     const metrics = engine.view().metrics;
@@ -457,7 +457,7 @@ describe("readiness display (engine level)", () => {
   it("reports a number once a safety check ran", async () => {
     const time = clock();
     const market = ready(time.now);
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     const metrics = engine.view().metrics;

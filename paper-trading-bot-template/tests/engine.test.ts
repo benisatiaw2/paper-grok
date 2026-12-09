@@ -27,7 +27,7 @@ describe("paper engine", () => {
   it("opens from a live-shaped quote, then stop-loss sells inside the session", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     const open = engine.snapshot().current;
@@ -51,7 +51,7 @@ describe("paper engine", () => {
     market.gate = new Promise((resolve) => {
       release = resolve;
     });
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     const tick = engine.tick();
     await waitFor(() => market.buyCalls >= 1);
@@ -73,7 +73,7 @@ describe("paper engine", () => {
   it("closes an open position on kill and reports the final balance", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     expect(engine.snapshot().current.positions).toHaveLength(1);
@@ -109,7 +109,7 @@ describe("paper engine", () => {
     const initial = initialState();
     initial.bankrollUsd = 4;
     initial.parked = [position];
-    const engine = new PaperEngine({ market, now: time.now, initial });
+    const engine = new PaperEngine({ market, now: time.now, initial, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     market.priceQuote = { usdPrice: 0.1, decimals: 6, liquidityUsd: 50_000, fetchedAt: time.now() };
     await engine.tick();
     expect(market.sellCalls).toBe(0);
@@ -151,7 +151,7 @@ describe("paper engine", () => {
     const initial = initialState();
     initial.bankrollUsd = 4;
     initial.parked = [position];
-    const engine = new PaperEngine({ market, now: time.now, initial });
+    const engine = new PaperEngine({ market, now: time.now, initial, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     const preview = await engine.previewManualSell("parked2");
     const moved = await engine.confirmManualSell(preview.view.manualPreview?.id ?? "");
     expect(moved.ok).toBe(false);
@@ -174,7 +174,7 @@ describe("paper engine", () => {
     expect(engine.snapshot().current.stopReason).toBe("session_time");
     expect(market.buyCalls).toBe(0);
 
-    const goal = new PaperEngine({ market, now: time.now });
+    const goal = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await goal.start();
     await goal.stageGoal(4);
     expect(goal.snapshot().current.goalUsd).toBe(10_005);
@@ -197,11 +197,11 @@ describe("paper engine", () => {
       cashUsd: 0.4,
       goalUsd: 10_005,
     };
-    const insufficient = new PaperEngine({ market, now: time.now, initial: poor });
+    const insufficient = new PaperEngine({ market, now: time.now, initial: poor, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await insufficient.tick();
     expect(insufficient.snapshot().current.stopReason).toBe("insufficient_capital");
 
-    const profit = new PaperEngine({ market, now: time.now });
+    const profit = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await profit.start();
     const done = await profit.takeProfitNow();
     expect(done.ok).toBe(true);
@@ -215,12 +215,12 @@ describe("paper engine", () => {
     market.now = time.now;
     const rich = initialState();
     rich.bankrollUsd = 6;
-    const carried = new PaperEngine({ market, now: time.now, initial: rich });
+    const carried = new PaperEngine({ market, now: time.now, initial: rich, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await carried.start();
     expect(carried.snapshot().current.cashUsd).toBe(6);
     const poor = initialState();
     poor.bankrollUsd = 4;
-    const reset = new PaperEngine({ market, now: time.now, initial: poor });
+    const reset = new PaperEngine({ market, now: time.now, initial: poor, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await reset.start();
     expect(reset.snapshot().current.cashUsd).toBe(5);
   });
@@ -229,7 +229,7 @@ describe("paper engine", () => {
     const time = clock();
     const market = new FakeMarket();
     market.now = time.now;
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     const result = await engine.kill();
     expect(result.ok).toBe(true);
     expect(result.error).toMatch(/Nothing was sold/);

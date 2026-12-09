@@ -21,6 +21,17 @@ function fieldsPresent(candidate: Candidate): boolean {
   );
 }
 
+/**
+ * Ronde 2 entry filter: h1 buys/sells ratio at or above the configured minimum.
+ * Fail-closed: missing data never reaches here (fieldsPresent excludes nulls, and
+ * the ?? 0 defaults make 0/0 fail); zero sells with at least one buy passes (the
+ * ratio is unbounded), zero buys never passes.
+ */
+function buySellRatioPasses(buys: number, sells: number, minRatio: number): boolean {
+  if (sells === 0) return buys > 0;
+  return buys / sells >= minRatio;
+}
+
 function signalPass(candidate: Candidate, limits: Limits): boolean {
   const change = candidate.priceChangeH1 ?? 0;
   const volume = candidate.volumeH1Usd ?? 0;
@@ -30,7 +41,7 @@ function signalPass(candidate: Candidate, limits: Limits): boolean {
     change >= limits.minSignalChangeH1Pct &&
     change <= limits.maxSignalChangeH1Pct &&
     volume >= limits.minSignalVolumeH1Usd &&
-    buys > sells
+    buySellRatioPasses(buys, sells, limits.minBuySellRatioH1)
   );
 }
 
@@ -63,8 +74,8 @@ export function selectCandidate(
 /**
  * Why each candidate passed or failed the signal filter, for the decision log only. It applies the same
  * predicates as selectCandidate (same limits, same order) and changes nothing about which candidate is
- * chosen. `pass` means: complete data, liquid enough, inside the h1 window, enough volume, buys > sells,
- * and not excluded (held, or a recent safety fail).
+ * chosen. `pass` means: complete data, liquid enough, inside the h1 window, enough volume,
+ * h1 buys/sells ratio at or above the Ronde 2 minimum, and not excluded (held, or a recent safety fail).
  */
 export type CandidateVerdict = {
   symbol: string;
@@ -89,7 +100,7 @@ export function candidateVerdicts(
     else if ((candidate.priceChangeH1 as number) < limits.minSignalChangeH1Pct) verdict = "h1_change_below_min";
     else if ((candidate.priceChangeH1 as number) > limits.maxSignalChangeH1Pct) verdict = "h1_change_above_max";
     else if ((candidate.volumeH1Usd as number) < limits.minSignalVolumeH1Usd) verdict = "volume_below_min";
-    else if (!((candidate.buysH1 as number) > (candidate.sellsH1 as number))) verdict = "buys_not_above_sells";
+    else if (!buySellRatioPasses(candidate.buysH1 as number, candidate.sellsH1 as number, limits.minBuySellRatioH1)) verdict = "buy_sell_ratio_below_min";
     else if (exclude.has(candidate.mint)) verdict = "excluded_held_or_safety_fail";
     return {
       symbol: candidate.symbol,

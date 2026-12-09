@@ -19,13 +19,43 @@ export const PARTIAL_TP_FRACTION = 0.5;
 export const SHADOW_REMAINDER_STOP_FRACTION = 0.05;
 
 /**
- * Jupiter price lookup backoff (approved by the original owner, Dec 6 2026). Operational plumbing, not a trading limit:
- * a 429 or 5xx is retried after about 1.5 s, then about 3 s (each jittered by +/-25%), and the whole
- * lookup never runs longer than the budget so a tick stays inside its 15 s interval and marks stay fresh.
+ * Jupiter price lookup backoff (approved by the original owner, Dec 6 2026; 429 rule Dec 7 2026).
+ * Operational plumbing, not a trading limit: a 5xx is retried after about 1.5 s, then about 3 s
+ * (each jittered by +/-25%), inside a 10 s budget so a tick stays inside its 15 s interval.
+ * A 429 is NEVER retried (owner rule, Dec 7 2026): retrying inside the 60 s sliding window only
+ * burns the shared bucket; the next tick 15 s later sees a shifted window.
  */
 export const PRICE_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000];
 export const PRICE_RETRY_JITTER = 0.25;
 export const PRICE_LOOKUP_BUDGET_MS = 10_000;
+
+/**
+ * Entry live-check retry spacing (owner rule, Dec 7 2026): entry quotes retry CONNECTION
+ * failures only (no HTTP response), spaced 5 s, at most 2 retries, then fail closed.
+ * A 429 is never retried. Exit quotes do not use this spacing.
+ */
+export const ENTRY_RETRY_SPACING_MS = 5_000;
+export const ENTRY_RETRY_MAX = 2;
+
+/**
+ * Shadow 5-second checks (measurement only, Ronde-gated; owner rule Dec 7 2026).
+ * Log-only counterfactual exit timing while a position is open and near a trigger level.
+ * Never places or closes anything. Adoption of real 5 s checks requires >=10 informative
+ * shadow triggers, median and total counterfactual delta > 0 after impact costs, and S-4
+ * passing; otherwise the spacing is dropped and shadow turns off.
+ * Ronde 2 (Dec 9 2026): S-4 failed twice (shadowMinute429 = 20 on the full Ronde 1
+ * session), so adoption is dead under the registered rule and polling is OFF. Ledger
+ * variant scoring is unaffected (ledger-only, zero requests).
+ */
+export const SHADOW5S = Object.freeze({
+  enabled: false,
+  intervalMs: 5_000,
+  proximityFraction: 0.04,
+  moveFraction: 0.02,
+  budgetPerMinute: 24,
+  reserveTokens: 8,
+  pauseAfter429Ms: 60_000,
+});
 
 /** Permanent decision log on the data volume. Defaults; DECISION_LOG_DIR / DECISION_LOG_MAX_MB override them. */
 export const DECISION_LOG = Object.freeze({
@@ -41,12 +71,42 @@ export const LIMITS = Object.freeze({
   startingCashUsd: 5,
   defaultGoalUsd: 10_005,
   longTermTargetUsd: 1_000,
-  sessionMs: 12 * 60 * 60 * 1000,
-  minPositionUsd: 0.5,
-  maxPositionFraction: 0.2,
+  /**
+   * Session length 24 h (owner-approved deviation from the template's 12 h approval unit,
+   * Dec 7 2026; 12 h supervision retained via checkpoint + intra-session stop-rule wakes).
+   * Snapshotted into each session at start: changing this never extends a running session.
+   */
+  sessionMs: 24 * 60 * 60 * 1000,
+  /**
+   * Chain gates (lifetime closed trades): entries halt at the gate; the session
+   * finalizes when flat. Ronde 2 (Dec 9 2026) rebases the gates to its own
+   * evidence count: Ronde 1 stopped at the human gate with 52 lifetime trades,
+   * so the Ronde 2 human gate is 52+30 and completion is 52+60 (before the
+   * gap-extension rule, which is tracked in the ledger/report, not the engine).
+   */
+  chainGateTrades: 82,
+  chainCompleteTrades: 112,
+  /**
+   * Ronde 1: min position 0.5 -> 0.25 so the 50% partial leg stays viable at
+   * 10% sizing on a $5 session (leg = $0.25). Below this, entries fail closed.
+   */
+  minPositionUsd: 0.25,
+  /**
+   * Ronde 1 (owner-approved Dec 8 2026): sizing 20% -> 10% to buy evidence
+   * quantity per paper dollar; primary metric is EV% so sizing does not
+   * distort comparison against the template baseline.
+   */
+  maxPositionFraction: 0.1,
   maxOpenPositions: 2,
   stopLossFraction: 0.15,
   takeProfitFraction: 0.3,
+  /**
+   * Ronde 1 single strategy variable: after the partial take-profit, the
+   * remaining half exits on a trailing stop 10% below its peak fresh mark
+   * instead of riding to the fixed take-profit/stop. Chosen from shadow
+   * variant scoring (trailing10 led at chain-stop, +2.48pp EV% on 8 triggers).
+   */
+  trailingStopFraction: 0.1,
   /** See PARTIAL_TP_TRIGGER. Approved by the original owner, Dec 6 2026. */
   partialTpTrigger: PARTIAL_TP_TRIGGER,
   /** See PARTIAL_TP_FRACTION. Approved by the original owner, Dec 6 2026. */
@@ -71,6 +131,15 @@ export const LIMITS = Object.freeze({
   minSignalChangeH1Pct: 3,
   maxSignalChangeH1Pct: 25,
   minSignalVolumeH1Usd: 20_000,
+  /**
+   * Ronde 2 single strategy variable (Dec 9 2026): entry requires h1 buys/sells
+   * ratio >= 1.5, replacing the template's buys > sells. Chosen from shadow
+   * variant scoring (bsratio15 led entry variants at +1.62pp EV%, n=24) and the
+   * Ronde 1 diagnosis (clean entries died at stop-loss before partial TP; the
+   * trailing variable was never exercised on clean trades). Trailing stop 10%,
+   * sizing 10%, and all other Ronde 1 configuration are retained unchanged.
+   */
+  minBuySellRatioH1: 1.5,
   /** Extra round-trip buffer, in fraction, on top of impact and slippage caps. */
   roundTripBuffer: 0.01,
   manualPreviewMs: 20_000,

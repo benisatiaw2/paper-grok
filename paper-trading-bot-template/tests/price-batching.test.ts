@@ -46,28 +46,13 @@ describe("batched Jupiter price lookup (LiveMarket.prices)", () => {
     expect(batch.ok).toBe(true);
   });
 
-  it("retries once after a 429 and reports that it did", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(json({ code: 429 }, 429))
-      .mockResolvedValueOnce(json({ [A]: priceRow(0.5) }));
-    vi.stubGlobal("fetch", fetchMock);
-    const batch = await new LiveMarket({ retryDelaysMs: [0] }).prices([A]);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(batch.ok).toBe(true);
-    expect(batch.retried).toBe(true);
-    expect(batch.prices.get(A)?.usdPrice).toBe(0.5);
-    expect(warn.mock.calls.some((call) => String(call[0]).includes("429"))).toBe(true);
-  });
-
-  it("gives up after one retry and never swallows the status", async () => {
+  it("never retries a 429 and never swallows the status", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const fetchMock = vi.fn(async () => json({ code: 429 }, 429));
     vi.stubGlobal("fetch", fetchMock);
     const batch = await new LiveMarket({ retryDelaysMs: [0] }).prices([SOL_MINT, A]);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(batch).toMatchObject({ ok: false, status: 429, retried: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(batch).toMatchObject({ ok: false, status: 429, retried: false });
     expect(batch.prices.size).toBe(0);
     expect(warn.mock.calls.some((call) => String(call[0]).includes("failed: 429"))).toBe(true);
   });
@@ -122,7 +107,7 @@ function readyMarket(time: () => number) {
 }
 
 async function openOne(time: ReturnType<typeof clock>, market: FakeMarket) {
-  const engine = new PaperEngine({ market, now: time.now });
+  const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
   await engine.start();
   await engine.tick();
   expect(engine.snapshot().current.positions).toHaveLength(1);

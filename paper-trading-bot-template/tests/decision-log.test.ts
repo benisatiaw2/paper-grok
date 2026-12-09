@@ -162,7 +162,7 @@ describe("decision log in the engine", () => {
   it("writes a tick line with SOL, price-feed status and open marks, even with no session", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }) });
+    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.tick();
     const ticks = eventsOf("tick");
     expect(ticks).toHaveLength(1);
@@ -183,7 +183,7 @@ describe("decision log in the engine", () => {
       { ...candidate(time.now()), mint: "Cold333", symbol: "COLD", priceChangeH1: 1 },
       { ...candidate(time.now()), mint: "Thin444", symbol: "THIN", liquidityUsd: 100 },
     ];
-    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }) });
+    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     const evalLine = eventsOf("entry_eval")[0] as {
@@ -206,8 +206,8 @@ describe("decision log in the engine", () => {
   it("records safety failures, exits and every activity line, while the 60-line activity view is unchanged", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }) });
-    const plain = new PaperEngine({ market: readyMarket(time.now), now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
+    const plain = new PaperEngine({ market: readyMarket(time.now), now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     for (const e of [engine, plain]) {
       await e.start();
       await e.tick();
@@ -229,7 +229,7 @@ describe("decision log in the engine", () => {
   it("persists every re-entry decision with its inputs, including repeated blocks the activity log rate-limits", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }) });
+    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     time.add(15_000);
@@ -271,7 +271,7 @@ describe("decision log in the engine", () => {
   it("logs missing m15 data as a blocked re-entry with code data_missing", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }) });
+    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     time.add(15_000);
@@ -286,7 +286,7 @@ describe("decision log in the engine", () => {
   it("logs each price retry (succeeded or failed) and counts them in the diagnostics", async () => {
     const time = clock();
     const market = readyMarket(time.now);
-    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }) });
+    const engine = new PaperEngine({ market, now: time.now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     market.priceAttempts = [
       { attempt: 1, status: 429, ok: false, delayMs: 0, ms: 80 },
       { attempt: 2, status: 429, ok: false, delayMs: 1500, ms: 90 },
@@ -328,7 +328,7 @@ describe("decision log in the engine", () => {
     const run = async (decisions?: DecisionSink) => {
       const time = clock();
       const market = readyMarket(time.now);
-      const engine = new PaperEngine({ market, now: time.now, decisions });
+      const engine = new PaperEngine({ market, now: time.now, decisions, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
       await engine.start();
       await engine.tick();
       time.add(15_000);
@@ -343,7 +343,7 @@ describe("decision log in the engine", () => {
   });
 
   it("writes a boot line with the limits in force", () => {
-    const engine = new PaperEngine({ market: readyMarket(clock().now), now: clock().now, decisions: new FileDecisionLog({ dir }) });
+    const engine = new PaperEngine({ market: readyMarket(clock().now), now: clock().now, decisions: new FileDecisionLog({ dir }), limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     engine.recordBoot();
     expect(eventsOf("boot")[0]).toMatchObject({
       limits: { stopLossFraction: 0.15, takeProfitFraction: 0.3, partialTpTrigger: 0.1, partialTpFraction: 0.5, maxOpenPositions: 2 },
@@ -377,7 +377,7 @@ describe("candidateVerdicts (decision log only)", () => {
       lo: "h1_change_below_min",
       hi: "h1_change_above_max",
       vol: "volume_below_min",
-      sell: "buys_not_above_sells",
+      sell: "buy_sell_ratio_below_min",
       held: "excluded_held_or_safety_fail",
     });
   });
@@ -421,15 +421,15 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
-describe("longer jittered 429 backoff (LiveMarket.prices)", () => {
+describe("longer jittered 5xx backoff (429 is never retried) (LiveMarket.prices)", () => {
   const quiet = () => vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
   it("retries twice with about 1.5 s then 3 s, and reports whether each retry worked", async () => {
     const warn = quiet();
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce(json({}, 429))
-      .mockResolvedValueOnce(json({}, 429))
+      .mockResolvedValueOnce(json({}, 503))
+      .mockResolvedValueOnce(json({}, 503))
       .mockResolvedValueOnce(json({ [A]: priceRow(0.5) }));
     vi.stubGlobal("fetch", fetchMock);
     const waits: number[] = [];
@@ -438,19 +438,19 @@ describe("longer jittered 429 backoff (LiveMarket.prices)", () => {
     expect(waits).toEqual([1500, 3000]);
     expect(batch).toMatchObject({ ok: true, retried: true, status: 200 });
     expect(batch.attempts?.map((row) => [row.attempt, row.status, row.ok, row.delayMs])).toEqual([
-      [1, 429, false, 0],
-      [2, 429, false, 1500],
+      [1, 503, false, 0],
+      [2, 503, false, 1500],
       [3, 200, true, 3000],
     ]);
     expect(batch.prices.get(A)?.usdPrice).toBe(0.5);
     const text = warn.mock.calls.map((call) => String(call[0]));
-    expect(text.some((line) => line.includes("retry 1 failed: 429"))).toBe(true);
+    expect(text.some((line) => line.includes("retry 1 failed: 503"))).toBe(true);
     expect(text.some((line) => line.includes("retry 2 succeeded"))).toBe(true);
   });
 
   it("jitters each wait by at most +/-25%", async () => {
     quiet();
-    vi.stubGlobal("fetch", vi.fn(async () => json({}, 429)));
+    vi.stubGlobal("fetch", vi.fn(async () => json({}, 503)));
     for (const [random, first, second] of [
       [0, 1125, 2250],
       [1, 1875, 3750],
@@ -463,14 +463,14 @@ describe("longer jittered 429 backoff (LiveMarket.prices)", () => {
 
   it("gives up after the last retry and keeps the status", async () => {
     const warn = quiet();
-    const fetchMock = vi.fn(async () => json({}, 429));
+    const fetchMock = vi.fn(async () => json({}, 503));
     vi.stubGlobal("fetch", fetchMock);
     const batch = await new LiveMarket({ random: () => 0.5, sleep: async () => undefined }).prices([SOL_MINT, A]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(batch).toMatchObject({ ok: false, status: 429, retried: true });
+    expect(batch).toMatchObject({ ok: false, status: 503, retried: true });
     expect(batch.attempts).toHaveLength(3);
     expect(batch.prices.size).toBe(0);
-    expect(warn.mock.calls.some((call) => String(call[0]).includes("failed: 429") && String(call[0]).includes("3 attempt"))).toBe(true);
+    expect(warn.mock.calls.some((call) => String(call[0]).includes("failed: 503") && String(call[0]).includes("3 attempt"))).toBe(true);
   });
 
   it("never runs past its budget: a retry that would not fit inside it is skipped", async () => {
@@ -478,7 +478,7 @@ describe("longer jittered 429 backoff (LiveMarket.prices)", () => {
     let now = 0;
     const fetchMock = vi.fn(async () => {
       now += 400; // each HTTP attempt takes 400 ms
-      return json({}, 429);
+      return json({}, 503);
     });
     vi.stubGlobal("fetch", fetchMock);
     const waits: number[] = [];
@@ -525,13 +525,13 @@ describe("longer jittered 429 backoff (LiveMarket.prices)", () => {
     vi.stubGlobal("fetch", notFound);
     expect((await new LiveMarket({ sleep: async () => undefined }).prices([B])).attempts).toHaveLength(1);
     const controller = new AbortController();
-    const fetch429 = vi.fn(async () => {
+    const fetch503 = vi.fn(async () => {
       controller.abort();
-      return json({}, 429);
+      return json({}, 503);
     });
-    vi.stubGlobal("fetch", fetch429);
+    vi.stubGlobal("fetch", fetch503);
     await new LiveMarket({ sleep: async () => undefined }).prices([B], controller.signal);
-    expect(fetch429).toHaveBeenCalledTimes(1);
+    expect(fetch503).toHaveBeenCalledTimes(1);
   });
 
   it("has no hidden extra attempt when the first call works", async () => {

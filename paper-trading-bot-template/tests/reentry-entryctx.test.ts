@@ -41,7 +41,7 @@ function setPrice(market: FakeMarket, usd: number, at: number) {
 
 /** One entry at price 1.0 on Mint111, then a stop-loss. Equity is lower afterwards. */
 async function stopOutOnce(time: ReturnType<typeof clock>, market: FakeMarket) {
-  const engine = new PaperEngine({ market, now: time.now });
+  const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
   await engine.start();
   await engine.tick();
   expect(engine.snapshot().current.positions).toHaveLength(1);
@@ -371,12 +371,12 @@ describe("conditional re-entry in the engine", () => {
     const market = readyMarket(time.now);
     setPrice(market, 0.9, time.now());
     market.flow = { buys: 1, sells: 5 };
-    const first = new PaperEngine({ market, now: time.now, initial: seeded });
+    const first = new PaperEngine({ market, now: time.now, initial: seeded, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await first.tick();
     expect(first.snapshot().current.positions).toHaveLength(0);
     expect(messages(first).some((m) => m.startsWith("re-entry blocked DOG: buys<=sells m15"))).toBe(true);
     const restored = JSON.parse(JSON.stringify(first.snapshot())) as Persisted;
-    const second = new PaperEngine({ market, now: time.now, initial: restored });
+    const second = new PaperEngine({ market, now: time.now, initial: restored, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     time.add(15_000);
     setPrice(market, 0.9, time.now());
     await second.tick();
@@ -389,7 +389,7 @@ describe("entry context logging", () => {
     const time = clock();
     const market = readyMarket(time.now);
     market.candidates = [{ ...candidate(time.now()), origin: "trending" }];
-    const engine = new PaperEngine({ market, now: time.now });
+    const engine = new PaperEngine({ market, now: time.now, limits: { maxPositionFraction: 0.2, minPositionUsd: 0.5, trailingStopFraction: 1 } });
     await engine.start();
     await engine.tick();
     const position = engine.snapshot().current.positions[0];
